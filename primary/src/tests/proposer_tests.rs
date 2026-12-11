@@ -127,9 +127,7 @@ async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round(
 
 #[cfg(feature = "benchmark")]
 #[tokio::test]
-async fn omitted_leader_keeps_pending_batch_for_round_five() {
-    use futures::FutureExt;
-
+async fn a3_and_a5_propose_round_four_and_advance_immediately_in_fallback() {
     for (mode, delayed) in &[("A3", false), ("A5", true)] {
         let committee = committee();
         let name = committee.leader(4);
@@ -140,7 +138,6 @@ async fn omitted_leader_keeps_pending_batch_for_round_five() {
             "mode": mode, "launch_id": launch_id, "seed": 1, "delay_ms": 0, "delayed": delayed,
         });
         let profile = ProposalProfile::parse(&profile.to_string(), committee.size(), 0).unwrap();
-        // The Core supplies quorum parents from the other three authorities in both rounds.
         let parents = |round| {
             authorities
                 .iter()
@@ -158,12 +155,15 @@ async fn omitted_leader_keeps_pending_batch_for_round_five() {
         };
         let round_three = parents(3);
         let round_four = parents(4);
-        let expected_parents: std::collections::BTreeSet<_> =
+        let expected_parents_4: std::collections::BTreeSet<_> =
+            round_three.iter().map(|cert| cert.digest()).collect();
+        let expected_parents_5: std::collections::BTreeSet<_> =
             round_four.iter().map(|cert| cert.digest()).collect();
-        let digest = Digest(name.0);
-        let (tx_parents, rx_core) = channel(1);
-        let (_tx_digests, rx_workers) = channel(1);
-        let (tx_core, mut rx_headers) = channel(1);
+        let digest_4 = Digest(name.0);
+        let digest_5 = Digest([9u8; 32]);
+        let (tx_parents, rx_core) = channel(2);
+        let (tx_digests, rx_workers) = channel(2);
+        let (tx_core, mut rx_headers) = channel(2);
         let mut proposer = Proposer {
             name,
             committee,
@@ -179,36 +179,44 @@ async fn omitted_leader_keeps_pending_batch_for_round_five() {
             worker_network: ReliableSender::new(),
             worker_handlers: Vec::new(),
             signature_service: SignatureService::new(secret),
-            header_size: digest.size(),
-            max_header_delay: 10,
+            header_size: digest_4.size(),
+            max_header_delay: 5_000,
             rx_core,
             rx_workers,
             tx_core,
             round: 3,
             last_parents: round_three,
             last_leader: None,
-            digests: vec![(digest.clone(), 0)],
-            payload_size: digest.size(),
+            digests: vec![(digest_4.clone(), 0)],
+            payload_size: digest_4.size(),
         };
 
-        // Poll the real loop through the eligible slot before round-four parents arrive.
         let run = proposer.run();
         tokio::pin!(run);
-        assert!(run.as_mut().now_or_never().is_none());
-        assert!(
-            rx_headers.try_recv().is_err(),
-            "{} emitted a round-four header",
-            mode
-        );
-        tx_parents.send((round_four, 4)).await.unwrap();
-        let received = tokio::select! {
+        // Round 4 must NOT be omitted under A3/A5.
+        let h4 = tokio::select! {
             _ = &mut run => panic!("proposer exited"),
             value = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv()) => value,
-        };
-        let header = received.expect("round five timed out").unwrap();
-        assert_eq!(header.round, 5, "{}", mode);
-        assert_eq!(header.payload.get(&digest), Some(&0), "{}", mode);
-        assert_eq!(header.parents, expected_parents, "{}", mode);
-        assert!(header.verify(&crate::common::committee()).is_ok());
+        }
+        .expect("round four timed out")
+        .unwrap();
+        assert_eq!(h4.round, 4, "{}", mode);
+        assert_eq!(h4.payload.get(&digest_4), Some(&0), "{}", mode);
+        assert_eq!(h4.parents, expected_parents_4, "{}", mode);
+        assert!(h4.verify(&crate::common::committee()).is_ok());
+
+        // Round 5 advances immediately on round-4 parents without waiting 5,000 ms.
+        tx_digests.send((digest_5.clone(), 0)).await.unwrap();
+        tx_parents.send((round_four, 4)).await.unwrap();
+        let h5 = tokio::select! {
+            _ = &mut run => panic!("proposer exited"),
+            value = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv()) => value,
+        }
+        .expect("round five timed out")
+        .unwrap();
+        assert_eq!(h5.round, 5, "{}", mode);
+        assert_eq!(h5.payload.get(&digest_5), Some(&0), "{}", mode);
+        assert_eq!(h5.parents, expected_parents_5, "{}", mode);
+        assert!(h5.verify(&crate::common::committee()).is_ok());
     }
 }

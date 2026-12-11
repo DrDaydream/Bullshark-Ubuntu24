@@ -57,16 +57,14 @@ impl ProposalProfile {
         Ok(profile)
     }
 
-    pub fn action(&self, round: u64, is_local_leader: impl FnOnce() -> bool) -> Action {
-        // Regular leaders occupy rounds 2, 4, 6, ... . Omit the second, fourth, ... .
-        if round > 0 && round % 4 == 0 && is_local_leader() {
-            return Action::Omit;
-        }
+    pub fn action(&self, round: u64, _is_local_leader: impl FnOnce() -> bool) -> Action {
+        // A3 and A5 run directly in asynchronous Fallback mode and apply only
+        // the uniform local proposal delay (0..=delay_ms) without omitting round 4k.
         if !self.delayed || self.delay_ms == 0 {
             return Action::Propose;
         }
         let mut hasher = Sha512::new();
-        hasher.update(b"bullshark-local-proposal-delay-v1");
+        hasher.update(b"local-proposal-delay-v1");
         hasher.update(self.seed.to_le_bytes());
         hasher.update(self.launch_id.to_le_bytes());
         hasher.update(round.to_le_bytes());
@@ -93,7 +91,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_regular_leader_omits_every_second_slot_in_both_modes() {
+    fn a3_and_a5_never_omit_regular_leaders_in_both_modes() {
         for profile in &[
             profile(Mode::A3, false),
             profile(Mode::A3, true),
@@ -102,10 +100,7 @@ mod tests {
             for round in 1..=32 {
                 for authority in 0..20 {
                     let action = profile.action(round, || authority == round % 20);
-                    assert_eq!(
-                        action == Action::Omit,
-                        round % 4 == 0 && authority == round % 20
-                    );
+                    assert_ne!(action, Action::Omit);
                 }
             }
         }
