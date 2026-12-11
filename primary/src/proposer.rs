@@ -170,12 +170,38 @@ impl Proposer {
             .await;
     }
 
+    fn max_batches_per_header(&self) -> usize {
+        if self.header_size == 0 {
+            return usize::MAX;
+        }
+        // LemonShark Appendix E.2: cap each block at `header_size` bytes (~32 batches for 1000B).
+        self.header_size.saturating_add(31) / 32
+    }
+
+    fn drain_worker_digests(&mut self) {
+        let cap = self.max_batches_per_header();
+        while self.digests.len() < cap {
+            match self.rx_workers.try_recv() {
+                Ok((digest, worker_id)) => {
+                    self.payload_size += digest.size();
+                    self.digests.push((digest, worker_id));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     async fn make_header(&mut self) {
+        self.drain_worker_digests();
+        let take = self.digests.len().min(self.max_batches_per_header());
+        let batch: Vec<_> = self.digests.drain(..take).collect();
+        self.payload_size = self.digests.iter().map(|(d, _)| d.size()).sum();
+
         // Make a new header.
         let header = Header::new(
             self.name,
             self.round,
-            self.digests.drain(..).collect(),
+            batch.into_iter().collect(),
             self.last_parents.drain(..).map(|x| x.digest()).collect(),
             &mut self.signature_service,
         )
@@ -269,7 +295,8 @@ impl Proposer {
             // (ii) we have enough digests (minimum header size) and we are on the happy path (we can vote for
             // the leader or the leader has enough votes to enable a commit).
             let enough_parents = !self.last_parents.is_empty();
-            let enough_digests = self.payload_size >= self.header_size;
+            let has_digests = !self.digests.is_empty();
+            let enough_digests = self.payload_size >= self.header_size || has_digests;
             let timer_expired = timer.is_elapsed();
 
             let eligible = (timer_expired || (enough_digests && advance)) && enough_parents;
@@ -326,9 +353,8 @@ impl Proposer {
                     self.last_parents.clear();
                     self.last_leader = None;
                 } else {
-                    // Make a new header.
+                    // Make a new header (payload_size is updated for any remaining queued digests).
                     self.make_header().await;
-                    self.payload_size = 0;
                 }
 
                 // Reschedule the timer.

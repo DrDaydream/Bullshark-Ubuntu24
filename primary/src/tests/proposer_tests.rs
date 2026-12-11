@@ -67,6 +67,64 @@ async fn propose_payload() {
     assert!(header.verify(&committee()).is_ok());
 }
 
+#[tokio::test]
+async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round() {
+    let (name, secret) = keys().pop().unwrap();
+    let signature_service = SignatureService::new(secret);
+
+    let (tx_parents, rx_parents) = channel(8);
+    let (tx_our_digests, rx_our_digests) = channel(16);
+    let (tx_headers, mut rx_headers) = channel(8);
+
+    // Queue 3 batches before spawning so all 3 are deterministically available for round 1.
+    for i in 1u8..=3 {
+        tx_our_digests.send((Digest([i; 32]), 0)).await.unwrap();
+    }
+
+    // header_size = 64 => upper-limit of 2 batch digests per header (LemonShark bound).
+    Proposer::spawn(
+        name,
+        committee(),
+        signature_service,
+        /* header_size */ 64,
+        /* max_header_delay */ 5_000,
+        /* rx_core */ rx_parents,
+        /* rx_workers */ rx_our_digests,
+        /* tx_core */ tx_headers,
+    );
+
+    let h1 = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h1.round, 1);
+    assert_eq!(h1.payload.len(), 2);
+
+    // Supply round-1 parents including the round-1 leader so round 2 advances immediately
+    // with the 3rd queued batch (without waiting for the 5,000 ms leader timeout).
+    let round1_parents: Vec<_> = committee()
+        .authorities
+        .keys()
+        .copied()
+        .map(|author| Certificate {
+            header: Header {
+                author,
+                round: 1,
+                ..Header::default()
+            },
+            ..Certificate::default()
+        })
+        .collect();
+    tx_parents.send((round1_parents, 1)).await.unwrap();
+
+    let h2 = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h2.round, 2);
+    assert_eq!(h2.payload.len(), 1);
+}
+
 #[cfg(feature = "benchmark")]
 #[tokio::test]
 async fn omitted_leader_keeps_pending_batch_for_round_five() {
