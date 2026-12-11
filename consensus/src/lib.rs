@@ -3,7 +3,10 @@ use config::{Committee, Stake};
 use crypto::Hash as _;
 use crypto::{Digest, PublicKey};
 use log::{debug, info, log_enabled, warn};
-use primary::{Certificate, Round};
+use primary::{
+    elect_fallback_coin_leader, Certificate, CoinShare, Header, Round,
+    BULLSHARK_FALLBACK_COIN_DOMAIN,
+};
 use std::cmp::max;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc::{Receiver, Sender};
@@ -15,6 +18,12 @@ pub mod consensus_tests;
 /// The representation of the DAG in memory.
 type Dag = HashMap<Round, HashMap<PublicKey, (Digest, Certificate)>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConsensusMode {
+    Steady,
+    Fallback,
+}
+
 /// The state that needs to be persisted for crash-recovery.
 struct State {
     /// The last committed round.
@@ -25,12 +34,20 @@ struct State {
     /// Keeps the latest committed certificate (and its parents) for every authority. Anything older
     /// must be regularly cleaned up through the function `update`.
     dag: Dag,
+    /// Active consensus mode (automatic Steady <-> Fallback switching, or forced Fallback in A3/A5).
+    mode: ConsensusMode,
+    /// True when running under A3/A5 or legacy BULLSHARK_FAULTS > 0 (defaults to & stays in Fallback).
+    forced_fallback: bool,
     /// Fallback rounds already committed or skipped by the active scheduler.
     resolved_fallback_rounds: HashSet<Round>,
+    /// Piggybacked wave-round-4 coin shares indexed by target fallback leader round (`4w - 2`).
+    fallback_coin_shares: HashMap<Round, HashMap<PublicKey, CoinShare>>,
+    /// Fallback leaders revealed once >= 2f+1 valid coin shares for `target_round` arrived.
+    revealed_fallback_leaders: HashMap<Round, PublicKey>,
 }
 
 impl State {
-    fn new(genesis: Vec<Certificate>) -> Self {
+    fn new(genesis: Vec<Certificate>, forced_fallback: bool) -> Self {
         let genesis = genesis
             .into_iter()
             .map(|x| (x.origin(), (x.digest(), x)))
@@ -40,8 +57,49 @@ impl State {
             last_committed_round: 0,
             last_committed: genesis.iter().map(|(x, (_, y))| (*x, y.round())).collect(),
             dag: [(0, genesis)].iter().cloned().collect(),
+            mode: if forced_fallback {
+                ConsensusMode::Fallback
+            } else {
+                ConsensusMode::Steady
+            },
+            forced_fallback,
             resolved_fallback_rounds: HashSet::new(),
+            fallback_coin_shares: HashMap::new(),
+            revealed_fallback_leaders: HashMap::new(),
         }
+    }
+
+    fn record_fallback_coin_share(
+        &mut self,
+        header: &Header,
+        committee: &Committee,
+    ) -> Option<Round> {
+        if header.round < 5 || header.round % 4 != 1 {
+            return None;
+        }
+        let target = header.round - 3;
+        if self.revealed_fallback_leaders.contains_key(&target) {
+            return None;
+        }
+        let share = header.coin_share.as_ref()?;
+        if !share.verify_for_header(BULLSHARK_FALLBACK_COIN_DOMAIN, target, &header.author) {
+            return None;
+        }
+        let entries = self.fallback_coin_shares.entry(target).or_default();
+        if entries.insert(header.author, share.clone()).is_some() {
+            return None;
+        }
+        let stake: Stake = entries.keys().map(|author| committee.stake(author)).sum();
+        if stake >= committee.quorum_threshold() {
+            let leader = elect_fallback_coin_leader(target, committee);
+            self.revealed_fallback_leaders.insert(target, leader);
+            debug!(
+                "Bullshark fallback coin leader revealed for round {} after {} stake: {}",
+                target, stake, leader
+            );
+            return Some(target);
+        }
+        None
     }
 
     /// Update and clean up internal state base on committed certificates.
@@ -60,6 +118,12 @@ impl State {
                 !authorities.is_empty() && r + gc_depth >= last_committed_round
             });
         }
+        self.fallback_coin_shares
+            .retain(|r, _| r.saturating_add(gc_depth) >= last_committed_round);
+        self.revealed_fallback_leaders
+            .retain(|r, _| r.saturating_add(gc_depth) >= last_committed_round);
+        self.resolved_fallback_rounds
+            .retain(|r| r.saturating_add(gc_depth) >= last_committed_round);
     }
 }
 
@@ -82,11 +146,23 @@ pub struct Consensus {
 }
 
 impl Consensus {
-    fn dynamic_adversary_enabled() -> bool {
-        std::env::var("BULLSHARK_FAULTS")
+    fn forced_fallback_from_profile(raw: &str) -> bool {
+        let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        compact.contains("\"mode\":\"A3\"") || compact.contains("\"mode\":\"A5\"")
+    }
+
+    fn forced_fallback_enabled() -> bool {
+        let legacy_dynamic = std::env::var("BULLSHARK_FAULTS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .map_or(false, |faults| faults > 0)
+            .map_or(false, |faults| faults > 0);
+        if legacy_dynamic {
+            return true;
+        }
+        // A3 and A5 default directly to the 4-round Coin Fallback path.
+        std::env::var("BULLSHARK_BENCH_PROPOSAL_PROFILE")
+            .ok()
+            .map_or(false, |raw| Self::forced_fallback_from_profile(&raw))
     }
 
     pub fn spawn(
@@ -112,12 +188,15 @@ impl Consensus {
 
     async fn run(&mut self) {
         // The consensus state (everything else is immutable).
-        let mut state = State::new(self.genesis.clone());
+        let mut state = State::new(self.genesis.clone(), Self::forced_fallback_enabled());
 
         // Listen to incoming certificates.
         while let Some(certificate) = self.rx_primary.recv().await {
             debug!("Processing {:?}", certificate);
             let round = certificate.round();
+
+            // Record any piggybacked fallback coin share carried on wave-round-4 headers.
+            state.record_fallback_coin_share(&certificate.header, &self.committee);
 
             // Add the new certificate to the local storage.
             state
@@ -126,196 +205,219 @@ impl Consensus {
                 .or_insert_with(HashMap::new)
                 .insert(certificate.origin(), (certificate.digest(), certificate));
 
-            // Try to order the dag to commit. Start from the previous round and check if it is a leader round.
-            let r = round - 1;
+            let round_stake: Stake = state
+                .dag
+                .get(&round)
+                .map(|certificates| {
+                    certificates
+                        .values()
+                        .map(|(_, cert)| self.committee.stake(&cert.origin()))
+                        .sum()
+                })
+                .unwrap_or(0);
 
-            let dynamic = Self::dynamic_adversary_enabled();
-            // Normal mode evaluates both steady leaders (wave rounds 1 and
-            // 3). Active-adversary mode waits until the end of wave round 3
-            // and evaluates the fallback selected from wave round 1.
-            let leader_round = if dynamic {
-                if round < 5 || round % 4 != 1 {
-                    continue;
-                }
-                round - 3
-            } else {
-                if r % 2 != 0 || r < 2 {
-                    continue;
-                }
-                r
-            };
-
-            // Get the certificate's digest of the leader. If we already ordered this leader, there is nothing to do.
-            if leader_round <= state.last_committed_round {
-                continue;
-            }
-            if dynamic && state.resolved_fallback_rounds.contains(&leader_round) {
-                continue;
-            }
-
-            // The active adversary silences every steady leader. Wait until a
-            // quorum of the support round is visible, then resolve exactly one
-            // deterministic pseudo-random fallback candidate.
-            if dynamic {
-                let support_stake: Stake = state
-                    .dag
-                    .get(&round)
-                    .map(|certificates| {
-                        certificates
+            // 1. Steady-state fast path (2 rounds per steady leader).
+            if state.mode == ConsensusMode::Steady {
+                let r = round.saturating_sub(1);
+                if r % 2 == 0 && r >= 2 && r > state.last_committed_round {
+                    let steady_committed = if let Some((leader_digest, leader)) =
+                        self.leader(r, &state.dag).cloned()
+                    {
+                        let stake: Stake = state
+                            .dag
+                            .get(&round)
+                            .expect("We should have the whole history by now")
                             .values()
-                            .map(|(_, certificate)| self.committee.stake(&certificate.origin()))
-                            .sum()
-                    })
-                    .unwrap_or(0);
-                if support_stake < self.committee.quorum_threshold() {
+                            .filter(|(_, x)| x.header.parents.contains(&leader_digest))
+                            .map(|(_, x)| self.committee.stake(&x.origin()))
+                            .sum();
+                        if stake >= self.committee.validity_threshold() {
+                            debug!("Steady leader {:?} has enough support", leader);
+                            self.commit_leader(&leader, false, &mut state).await;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if steady_committed {
+                        continue;
+                    }
+                    // End of a 4-round wave (`round == 4w + 1`) with 2f+1 certificates and
+                    // steady leader still uncommitted => switch to Fallback mode and evaluate
+                    // the 2f+1 Fallback Coin Leader for round `round - 3`.
+                    if round >= 5
+                        && round % 4 == 1
+                        && round_stake >= self.committee.quorum_threshold()
+                    {
+                        debug!(
+                            "Steady wave failed at round {}; switching to Fallback mode",
+                            round
+                        );
+                        state.mode = ConsensusMode::Fallback;
+                    } else {
+                        continue;
+                    }
+                } else {
                     continue;
                 }
             }
-            let selected = if dynamic {
-                self.fallback_leader(leader_round, &state.dag)
-            } else {
-                self.leader(leader_round, &state.dag)
+
+            // 2. Asynchronous Fallback path (4 rounds per wave, 2f+1 Coin Leader).
+            if round < 5 || round % 4 != 1 {
+                continue;
+            }
+            let leader_round = round - 3;
+            if leader_round <= state.last_committed_round
+                || state.resolved_fallback_rounds.contains(&leader_round)
+            {
+                continue;
+            }
+            if round_stake < self.committee.quorum_threshold() {
+                continue;
+            }
+            let fallback_author = match state.revealed_fallback_leaders.get(&leader_round).copied()
+            {
+                Some(author) => author,
+                None => continue,
             };
-            let (leader_digest, leader) = match selected {
+            let selected = state
+                .dag
+                .get(&leader_round)
+                .and_then(|row| row.get(&fallback_author))
+                .cloned();
+            let (_leader_digest, leader) = match selected {
                 Some(x) => x,
-                None if dynamic => {
+                None => {
                     state.resolved_fallback_rounds.insert(leader_round);
                     #[cfg(feature = "benchmark")]
                     info!("Fallback outcome round {} outcome skip", leader_round);
                     continue;
                 }
-                None => continue,
             };
-
-            // Check if the leader has f+1 support from its children (ie. round r-1).
             let stake: Stake = state
                 .dag
                 .get(&round)
                 .expect("We should have the whole history by now")
                 .values()
-                .filter(|(_, x)| {
-                    if dynamic {
-                        self.linked(x, leader, &state.dag)
-                    } else {
-                        x.header.parents.contains(leader_digest)
-                    }
-                })
+                .filter(|(_, x)| self.linked(x, &leader, &state.dag))
                 .map(|(_, x)| self.committee.stake(&x.origin()))
                 .sum();
-
-            // If it is the case, we can commit the leader. But first, we need to recursively go back to
-            // the last committed leader, and commit all preceding leaders in the right order. Committing
-            // a leader block means committing all its dependencies.
-            let required_support = if dynamic {
-                self.committee.quorum_threshold()
-            } else {
-                self.committee.validity_threshold()
-            };
-            if stake < required_support {
-                debug!("Leader {:?} does not have enough support", leader);
-                if dynamic {
-                    state.resolved_fallback_rounds.insert(leader_round);
-                    #[cfg(feature = "benchmark")]
-                    info!("Fallback outcome round {} outcome skip", leader_round);
-                }
-                continue;
-            }
-            if dynamic {
+            if stake < self.committee.quorum_threshold() {
+                debug!(
+                    "Fallback coin leader {:?} does not have enough support",
+                    leader
+                );
                 state.resolved_fallback_rounds.insert(leader_round);
                 #[cfg(feature = "benchmark")]
-                info!("Fallback outcome round {} outcome commit", leader_round);
+                info!("Fallback outcome round {} outcome skip", leader_round);
+                continue;
             }
-
-            // Get an ordered list of past leaders that are linked to the current leader.
-            debug!("Leader {:?} has enough support", leader);
-            let mut sequence = Vec::new();
-            let trigger_digest = leader.digest();
-            let trigger_header_digest = leader.header.digest();
-            let leaders_to_commit = if dynamic {
-                vec![leader.clone()]
-            } else {
-                self.order_leaders(leader, &state)
-            };
-            for leader in leaders_to_commit.iter().rev() {
-                #[cfg(feature = "benchmark")]
-                info!(
-                    "Leader path stats leader {:?} path {}",
-                    leader.header.digest(),
-                    if dynamic {
-                        "fallback"
-                    } else if leader.digest() == trigger_digest {
-                        "steady"
-                    } else {
-                        "fallback"
-                    }
-                );
-                // Starting from the oldest leader, flatten the sub-dag referenced by the leader.
-                for x in self.order_dag(leader, &state) {
-                    // Update and clean up internal state.
-                    state.update(&x, self.gc_depth);
-
-                    // Add the certificate to the sequence.
-                    sequence.push(x);
-                }
-            }
-
-            // Log the latest committed round of every authority (for debug).
-            if log_enabled!(log::Level::Debug) {
-                for (name, round) in &state.last_committed {
-                    debug!("Latest commit of {}: Round {}", name, round);
-                }
-            }
-
-            // Output the sequence in the right order.
+            state.resolved_fallback_rounds.insert(leader_round);
             #[cfg(feature = "benchmark")]
-            for certificate in &sequence {
-                let is_leader = if dynamic {
+            info!("Fallback outcome round {} outcome commit", leader_round);
+            self.commit_leader(&leader, true, &mut state).await;
+            if !state.forced_fallback {
+                debug!(
+                    "Fallback coin leader committed for round {}; returning to Steady mode",
+                    leader_round
+                );
+                state.mode = ConsensusMode::Steady;
+            }
+        }
+    }
+
+    async fn commit_leader(
+        &mut self,
+        leader: &Certificate,
+        fallback_path: bool,
+        state: &mut State,
+    ) {
+        let mut sequence = Vec::new();
+        #[cfg(feature = "benchmark")]
+        let trigger_digest = leader.digest();
+        #[cfg(feature = "benchmark")]
+        let trigger_header_digest = leader.header.digest();
+        let leaders_to_commit = self.order_leaders(leader, fallback_path, state);
+        for leader in leaders_to_commit.iter().rev() {
+            #[cfg(feature = "benchmark")]
+            info!(
+                "Leader path stats leader {:?} path {}",
+                leader.header.digest(),
+                if fallback_path {
+                    "fallback"
+                } else if leader.digest() == trigger_digest {
+                    "steady"
+                } else {
+                    "fallback"
+                }
+            );
+            // Starting from the oldest leader, flatten the sub-dag referenced by the leader.
+            for x in self.order_dag(leader, state) {
+                // Update and clean up internal state.
+                state.update(&x, self.gc_depth);
+
+                // Add the certificate to the sequence.
+                sequence.push(x);
+            }
+        }
+
+        // Log the latest committed round of every authority (for debug).
+        if log_enabled!(log::Level::Debug) {
+            for (name, round) in &state.last_committed {
+                debug!("Latest commit of {}: Round {}", name, round);
+            }
+        }
+
+        // Output the sequence in the right order.
+        #[cfg(feature = "benchmark")]
+        for certificate in &sequence {
+            let is_leader = if fallback_path {
+                certificate.header.digest() == trigger_header_digest
+            } else {
+                certificate.round() % 2 == 0
+                    && certificate.origin() == self.committee.leader(certificate.round() as usize)
+            };
+            if !is_leader {
+                info!(
+                    "Header rule-ordered round {} digest {:?}",
+                    certificate.round(),
+                    certificate.header.digest()
+                );
+            }
+        }
+        for certificate in sequence {
+            #[cfg(not(feature = "benchmark"))]
+            info!("Committed {}", certificate.header);
+
+            #[cfg(feature = "benchmark")]
+            info!(
+                "Header committed round {} digest {:?} leader {}",
+                certificate.round(),
+                certificate.header.digest(),
+                if fallback_path {
                     certificate.header.digest() == trigger_header_digest
                 } else {
                     certificate.round() % 2 == 0
                         && certificate.origin()
                             == self.committee.leader(certificate.round() as usize)
-                };
-                if !is_leader {
-                    info!(
-                        "Header rule-ordered round {} digest {:?}",
-                        certificate.round(),
-                        certificate.header.digest()
-                    );
                 }
+            );
+
+            #[cfg(feature = "benchmark")]
+            for digest in certificate.header.payload.keys() {
+                // NOTE: This log entry is used to compute performance.
+                info!("Committed {} -> {:?}", certificate.header, digest);
             }
-            for certificate in sequence {
-                #[cfg(not(feature = "benchmark"))]
-                info!("Committed {}", certificate.header);
 
-                #[cfg(feature = "benchmark")]
-                info!(
-                    "Header committed round {} digest {:?} leader {}",
-                    certificate.round(),
-                    certificate.header.digest(),
-                    if dynamic {
-                        certificate.header.digest() == trigger_header_digest
-                    } else {
-                        certificate.round() % 2 == 0
-                            && certificate.origin()
-                                == self.committee.leader(certificate.round() as usize)
-                    }
-                );
+            self.tx_primary
+                .send(certificate.clone())
+                .await
+                .expect("Failed to send certificate to primary");
 
-                #[cfg(feature = "benchmark")]
-                for digest in certificate.header.payload.keys() {
-                    // NOTE: This log entry is used to compute performance.
-                    info!("Committed {} -> {:?}", certificate.header, digest);
-                }
-
-                self.tx_primary
-                    .send(certificate.clone())
-                    .await
-                    .expect("Failed to send certificate to primary");
-
-                if let Err(e) = self.tx_output.send(certificate).await {
-                    warn!("Failed to output certificate: {}", e);
-                }
+            if let Err(e) = self.tx_output.send(certificate).await {
+                warn!("Failed to output certificate: {}", e);
             }
         }
     }
@@ -338,43 +440,58 @@ impl Consensus {
         dag.get(&round).map(|x| x.get(&leader)).flatten()
     }
 
-    /// Select one common pseudo-random fallback from wave round 1, excluding
-    /// both steady leaders designated for wave rounds 1 and 3.
-    fn fallback_leader<'a>(
+    /// Returns the revealed fallback coin leader certificate for wave-round-1 `first_round`.
+    fn revealed_fallback_leader<'a>(
         &self,
         first_round: Round,
-        dag: &'a Dag,
+        state: &'a State,
     ) -> Option<&'a (Digest, Certificate)> {
-        let first_steady = self.committee.leader(first_round as usize);
-        let third_steady = self.committee.leader((first_round + 2) as usize);
-        let candidates: Vec<_> = self
-            .committee
-            .authorities
-            .keys()
-            .filter(|authority| **authority != first_steady && **authority != third_steady)
-            .cloned()
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        let wave = first_round.saturating_sub(2) / 4;
-        let mixed = wave
-            .wrapping_mul(0x9E37_79B9)
-            .wrapping_add(wave.rotate_left(7));
-        let fallback = candidates[mixed as usize % candidates.len()];
-        dag.get(&first_round).and_then(|round| round.get(&fallback))
+        let author = state.revealed_fallback_leaders.get(&first_round)?;
+        state.dag.get(&first_round).and_then(|row| row.get(author))
     }
 
     /// Order the past leaders that we didn't already commit.
-    fn order_leaders(&self, leader: &Certificate, state: &State) -> Vec<Certificate> {
+    fn order_leaders(
+        &self,
+        leader: &Certificate,
+        fallback_path: bool,
+        state: &State,
+    ) -> Vec<Certificate> {
         let mut to_commit = vec![leader.clone()];
         let mut leader = leader;
         for r in (state.last_committed_round + 2..leader.round())
             .rev()
             .step_by(2)
         {
-            // Get the certificate proposed by the previous leader.
-            let (_, prev_leader) = match self.leader(r, &state.dag) {
+            if state.forced_fallback {
+                if r % 4 != 2 {
+                    continue;
+                }
+                let (_, prev_leader) = match self.revealed_fallback_leader(r, state) {
+                    Some(x) => x,
+                    None => continue,
+                };
+                if self.linked(leader, prev_leader, &state.dag) {
+                    to_commit.push(prev_leader.clone());
+                    leader = prev_leader;
+                }
+                continue;
+            }
+
+            let candidate = if fallback_path && r % 4 == 2 {
+                self.revealed_fallback_leader(r, state)
+                    .or_else(|| self.leader(r, &state.dag))
+            } else {
+                self.leader(r, &state.dag).or_else(|| {
+                    if r % 4 == 2 {
+                        self.revealed_fallback_leader(r, state)
+                    } else {
+                        None
+                    }
+                })
+            };
+
+            let (_, prev_leader) = match candidate {
                 Some(x) => x,
                 None => continue,
             };

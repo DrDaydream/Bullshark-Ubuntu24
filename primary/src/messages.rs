@@ -10,12 +10,67 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::convert::TryInto;
 use std::fmt;
 
+/// Domain separator for Bullshark's 4-round fallback threshold coin leader.
+pub const BULLSHARK_FALLBACK_COIN_DOMAIN: &[u8] = b"bullshark-fallback-coin-v1";
+/// Placeholder threshold coin share length in bytes (models a compressed BLS12-381 G1 share).
+pub const COIN_SHARE_LEN: usize = 48;
+
+/// Simulated threshold coin share piggybacked on wave-round-4 headers (`round >= 5 && round % 4 == 1`)
+/// to elect wave-round-1's fallback leader (`round - 3`) once 2f+1 shares arrive.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct CoinShare {
+    pub target_round: Round,
+    pub share: Vec<u8>,
+}
+
+impl CoinShare {
+    pub fn new(domain: &[u8], target_round: Round, author: &PublicKey) -> Self {
+        let mut hasher = Sha512::new();
+        hasher.update(b"coin-share-v1");
+        hasher.update(domain);
+        hasher.update(target_round.to_le_bytes());
+        hasher.update(&author.0);
+        let digest = hasher.finalize();
+        Self {
+            target_round,
+            share: digest.as_slice()[..COIN_SHARE_LEN].to_vec(),
+        }
+    }
+
+    pub fn verify_for_header(
+        &self,
+        domain: &[u8],
+        expected_target: Round,
+        author: &PublicKey,
+    ) -> bool {
+        self.target_round == expected_target
+            && self.share.len() == COIN_SHARE_LEN
+            && *self == Self::new(domain, expected_target, author)
+    }
+}
+
+/// Deterministically elect a unique fallback leader for `target_round` once 2f+1 valid
+/// `CoinShare`s for `target_round` have been observed at wave round 4 (`target_round + 3`).
+pub fn elect_fallback_coin_leader(target_round: Round, committee: &Committee) -> PublicKey {
+    let mut keys: Vec<_> = committee.authorities.keys().copied().collect();
+    keys.sort();
+    let mut hasher = Sha512::new();
+    hasher.update(b"coin-leader-v1");
+    hasher.update(BULLSHARK_FALLBACK_COIN_DOMAIN);
+    hasher.update(target_round.to_le_bytes());
+    let digest = hasher.finalize();
+    let seed = u64::from_le_bytes(digest.as_slice()[..8].try_into().unwrap());
+    keys[(seed as usize) % keys.len()]
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Header {
     pub author: PublicKey,
     pub round: Round,
     pub payload: BTreeMap<Digest, WorkerId>,
     pub parents: BTreeSet<Digest>,
+    /// Fallback coin share piggybacked on wave-round-4 headers (`round >= 5 && round % 4 == 1`).
+    pub coin_share: Option<CoinShare>,
     pub id: Digest,
     pub signature: Signature,
 }
@@ -28,11 +83,14 @@ impl Header {
         parents: BTreeSet<Digest>,
         signature_service: &mut SignatureService,
     ) -> Self {
+        let coin_share = (round >= 5 && round % 4 == 1)
+            .then(|| CoinShare::new(BULLSHARK_FALLBACK_COIN_DOMAIN, round - 3, &author));
         let header = Self {
             author,
             round,
             payload,
             parents,
+            coin_share,
             id: Digest::default(),
             signature: Signature::default(),
         };
@@ -60,6 +118,23 @@ impl Header {
                 .map_err(|_| DagError::MalformedHeader(self.id.clone()))?;
         }
 
+        // Verify fallback coin share on wave-round-4 headers (`round >= 5 && round % 4 == 1`).
+        if self.round >= 5 && self.round % 4 == 1 {
+            let valid_share = self.coin_share.as_ref().map_or(false, |share| {
+                share.verify_for_header(
+                    BULLSHARK_FALLBACK_COIN_DOMAIN,
+                    self.round - 3,
+                    &self.author,
+                )
+            });
+            ensure!(valid_share, DagError::MalformedHeader(self.id.clone()));
+        } else {
+            ensure!(
+                self.coin_share.is_none(),
+                DagError::MalformedHeader(self.id.clone())
+            );
+        }
+
         // Check the signature.
         self.signature
             .verify(&self.id, &self.author)
@@ -78,6 +153,12 @@ impl Hash for Header {
         }
         for x in &self.parents {
             hasher.update(x);
+        }
+        if let Some(share) = &self.coin_share {
+            hasher.update(b"coin-share");
+            hasher.update(share.target_round.to_le_bytes());
+            hasher.update((share.share.len() as u64).to_le_bytes());
+            hasher.update(&share.share);
         }
         Digest(hasher.finalize().as_slice()[..32].try_into().unwrap())
     }

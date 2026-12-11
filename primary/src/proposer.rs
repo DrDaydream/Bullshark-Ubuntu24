@@ -35,6 +35,10 @@ pub struct Proposer {
     adversary_seed: u64,
     #[cfg(feature = "benchmark")]
     proposal_profile: Option<ProposalProfile>,
+    /// True in forced-fallback adversary modes (A3/A5 or legacy BULLSHARK_FAULTS > 0),
+    /// where the asynchronous Fallback path advances immediately on 2f+1 parents without
+    /// waiting `max_header_delay` for steady-state leaders.
+    forced_fallback: bool,
     /// Round for which `silent` was computed.
     silence_round: Round,
     /// Cached decision for `silence_round`.
@@ -111,6 +115,10 @@ impl Proposer {
         let genesis = Certificate::genesis(&committee);
         #[cfg(feature = "benchmark")]
         let proposal_profile = ProposalProfile::from_env(committee.size(), adversary_faults);
+        #[cfg(feature = "benchmark")]
+        let forced_fallback = adversary_faults > 0 || proposal_profile.is_some();
+        #[cfg(not(feature = "benchmark"))]
+        let forced_fallback = adversary_faults > 0;
         tokio::spawn(async move {
             Self {
                 name,
@@ -120,6 +128,7 @@ impl Proposer {
                 adversary_seed,
                 #[cfg(feature = "benchmark")]
                 proposal_profile,
+                forced_fallback,
                 silence_round: Round::default(),
                 silent: false,
                 pause_batches_during_silence,
@@ -390,11 +399,16 @@ impl Proposer {
                     }
 
                     // Check whether we can advance to the next round. Note that if we timeout,
-                    // we ignore this check and advance anyway.
-                    advance = match self.round % 2 {
-                        0 => self.update_leader(),
-                        _ => self.enough_votes(),
-                    }
+                    // we ignore this check and advance anyway. In forced-fallback mode (A3/A5
+                    // or BULLSHARK_FAULTS > 0), advance immediately once 2f+1 parents arrive.
+                    advance = if self.forced_fallback {
+                        true
+                    } else {
+                        match self.round % 2 {
+                            0 => self.update_leader(),
+                            _ => self.enough_votes(),
+                        }
+                    };
                 }
                 Some((digest, worker_id)) = self.rx_workers.recv() => {
                     self.payload_size += digest.size();

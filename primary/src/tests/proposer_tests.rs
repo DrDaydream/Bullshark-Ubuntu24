@@ -171,6 +171,7 @@ async fn omitted_leader_keeps_pending_batch_for_round_five() {
             adversary_faults: 0,
             adversary_seed: 0,
             proposal_profile: Some(profile),
+            forced_fallback: true,
             silence_round: 0,
             silent: false,
             pause_batches_during_silence: false,

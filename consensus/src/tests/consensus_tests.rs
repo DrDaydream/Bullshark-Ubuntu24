@@ -332,3 +332,108 @@ async fn missing_leader() {
     let certificate = rx_output.recv().await.unwrap();
     assert_eq!(certificate.round(), 4);
 }
+
+// Steady leaders for round 2 and round 4 both fail (node 0 is absent in rounds 2..4).
+// At round 5, once 2f+1 certificates carry valid fallback coin shares for round 2,
+// Bullshark automatically switches to Fallback, elects the round-2 fallback coin leader,
+// commits it, and switches back to Steady mode.
+#[tokio::test]
+async fn steady_switches_to_fallback_coin_leader_at_quorum_and_recovers() {
+    use tokio::time::{timeout, Duration};
+
+    let committee = mock_committee();
+    let mut all_keys: Vec<_> = keys().into_iter().map(|(x, _)| x).collect();
+    all_keys.sort();
+    let genesis = Certificate::genesis(&committee)
+        .iter()
+        .map(|x| x.digest())
+        .collect::<BTreeSet<_>>();
+
+    // Find a wave round 1 (`target = 4w - 2`) whose fallback coin leader is != all_keys[0]
+    // so omitting steady leader `all_keys[0]` leaves the fallback coin leader alive and commit-eligible.
+    let target_round = (0u64..20)
+        .map(|w| 2 + 4 * w)
+        .find(|&r| elect_fallback_coin_leader(r, &committee) != all_keys[0])
+        .expect("expected a wave whose fallback coin leader differs from keys[0]");
+    let reveal_round = target_round + 3;
+    let fallback_author = elect_fallback_coin_leader(target_round, &committee);
+
+    // Omit steady leader `all_keys[0]` across all rounds 1..reveal_round.
+    let active: Vec<_> = all_keys
+        .iter()
+        .copied()
+        .filter(|k| *k != all_keys[0])
+        .collect();
+    let (mut certificates, prev_parents) =
+        make_certificates(1, reveal_round - 1, &genesis, &active);
+
+    let (tx_waiter, rx_waiter) = channel(128);
+    let (tx_primary, mut rx_primary) = channel(128);
+    let (tx_output, mut rx_output) = channel(128);
+    Consensus::spawn(committee.clone(), 50, rx_waiter, tx_primary, tx_output);
+    tokio::spawn(async move { while rx_primary.recv().await.is_some() {} });
+
+    while let Some(mut cert) = certificates.pop_front() {
+        // Attach valid coin shares for any earlier wave-round-4 headers if target_round > 2,
+        // or omit them so only `reveal_round` triggers reveal.
+        if cert.round() >= 5 && cert.round() % 4 == 1 {
+            cert.header.coin_share = Some(CoinShare::new(
+                BULLSHARK_FALLBACK_COIN_DOMAIN,
+                cert.round() - 3,
+                &cert.origin(),
+            ));
+        }
+        tx_waiter.send(cert).await.unwrap();
+    }
+
+    // Deliver 2 (< 2f+1) certificates at `reveal_round` with valid coin shares for `target_round`.
+    for &author in &active[..2] {
+        let mut cert = mock_certificate(author, reveal_round, prev_parents.clone()).1;
+        cert.header.coin_share = Some(CoinShare::new(
+            BULLSHARK_FALLBACK_COIN_DOMAIN,
+            target_round,
+            &author,
+        ));
+        tx_waiter.send(cert).await.unwrap();
+    }
+    assert!(
+        timeout(Duration::from_millis(120), rx_output.recv())
+            .await
+            .is_err(),
+        "Fallback coin leader must not reveal before 2f+1 coin shares arrive"
+    );
+
+    // Deliver 3rd (2f+1) certificate at `reveal_round` -> switches to Fallback & commits `fallback_author`!
+    let third = active[2];
+    let mut cert = mock_certificate(third, reveal_round, prev_parents).1;
+    cert.header.coin_share = Some(CoinShare::new(
+        BULLSHARK_FALLBACK_COIN_DOMAIN,
+        target_round,
+        &third,
+    ));
+    tx_waiter.send(cert).await.unwrap();
+
+    let mut last_committed = None;
+    while let Ok(Some(c)) = timeout(Duration::from_millis(250), rx_output.recv()).await {
+        last_committed = Some(c);
+    }
+    let last = last_committed.expect("Fallback coin leader did not commit after 2f+1 shares");
+    assert_eq!(last.round(), target_round);
+    assert_eq!(last.origin(), fallback_author);
+}
+
+#[test]
+fn forced_fallback_profile_matches_a3_and_a5_only() {
+    assert!(Consensus::forced_fallback_from_profile(
+        r#"{"mode":"A3","launch_id":0,"seed":1,"delay_ms":200,"delayed":true}"#
+    ));
+    assert!(Consensus::forced_fallback_from_profile(
+        r#"{"mode": "A5", "launch_id": 0, "seed": 1, "delay_ms": 200, "delayed": true}"#
+    ));
+    assert!(!Consensus::forced_fallback_from_profile(
+        r#"{"mode":"A0","launch_id":0,"seed":1,"delay_ms":0,"delayed":false}"#
+    ));
+    assert!(!Consensus::forced_fallback_from_profile(
+        r#"{"mode":"A4","launch_id":0,"seed":1,"delay_ms":200,"delayed":true}"#
+    ));
+}

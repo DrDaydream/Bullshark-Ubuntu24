@@ -20,5 +20,8 @@ mod synchronizer;
 #[path = "tests/common.rs"]
 mod common;
 
-pub use crate::messages::{Certificate, Header};
+pub use crate::messages::{
+    elect_fallback_coin_leader, Certificate, CoinShare, Header, BULLSHARK_FALLBACK_COIN_DOMAIN,
+    COIN_SHARE_LEN,
+};
 pub use crate::primary::{Primary, PrimaryWorkerMessage, Round, WorkerPrimaryMessage};
