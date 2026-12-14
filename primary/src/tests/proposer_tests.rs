@@ -127,7 +127,7 @@ async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round(
 
 #[cfg(feature = "benchmark")]
 #[tokio::test]
-async fn a3_and_a5_delay_steady_leader_by_double_max_header_delay() {
+async fn a3_and_a5_delay_steady_leader_by_max_header_delay() {
     for (mode, delayed) in &[("A3", false), ("A5", true)] {
         let committee = committee();
         let name = committee.leader(4);
@@ -176,7 +176,7 @@ async fn a3_and_a5_delay_steady_leader_by_double_max_header_delay() {
             worker_handlers: Vec::new(),
             signature_service: SignatureService::new(secret),
             header_size: digest_4.size(),
-            max_header_delay: 120,
+            max_header_delay: 200,
             rx_core,
             rx_workers,
             tx_core,
@@ -190,7 +190,7 @@ async fn a3_and_a5_delay_steady_leader_by_double_max_header_delay() {
         let start = tokio::time::Instant::now();
         let run = proposer.run();
         tokio::pin!(run);
-        // Round 4 steady leader is delayed by max_header_delay * 2 = 240 ms (not omitted).
+        // Round 4 steady leader is delayed by max_header_delay = 200 ms (not omitted).
         let h4 = tokio::select! {
             _ = &mut run => panic!("proposer exited"),
             value = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv()) => value,
@@ -198,8 +198,8 @@ async fn a3_and_a5_delay_steady_leader_by_double_max_header_delay() {
         .expect("round four timed out")
         .unwrap();
         assert!(
-            start.elapsed() >= Duration::from_millis(200),
-            "expected steady leader delay >= 200ms in {}, got {:?}",
+            start.elapsed() >= Duration::from_millis(170),
+            "expected steady leader delay >= 170ms in {}, got {:?}",
             mode,
             start.elapsed()
         );

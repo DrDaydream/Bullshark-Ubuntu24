@@ -64,36 +64,53 @@ impl ProposalProfile {
     pub fn action(
         &self,
         round: u64,
-        is_steady_leader: impl FnOnce() -> bool,
+        steady_leader_launch_id: Option<u64>,
         max_header_delay: u64,
     ) -> Action {
-        // Every even-round Steady Leader in A3/A5 is delayed by max_header_delay * 2.
-        if round % 2 == 0 && is_steady_leader() {
-            let steady_delay = max_header_delay.saturating_mul(2);
-            return if steady_delay == 0 {
+        let f = (self.committee_size.saturating_sub(1) / 3) as u64;
+        // Strict per-round budget of exactly `f` fixed-delay nodes:
+        // - Even rounds: Steady Leader waits `max_header_delay`, plus `f - 1` fixed nodes `0..(f-1)`
+        //   (or `0..f` when the Steady Leader is already in `0..(f-1)`).
+        // - Odd rounds: fixed nodes `0..f` wait `delay_ms`.
+        if round % 2 == 0 {
+            if let Some(leader_id) = steady_leader_launch_id {
+                if self.launch_id == leader_id {
+                    return if max_header_delay == 0 {
+                        Action::Propose
+                    } else {
+                        Action::Wait(max_header_delay)
+                    };
+                }
+                let in_fixed_slow = if f == 0 {
+                    false
+                } else if leader_id < f - 1 {
+                    self.launch_id < f
+                } else {
+                    self.launch_id < f - 1
+                };
+                if in_fixed_slow {
+                    return if self.delay_ms == 0 {
+                        Action::Propose
+                    } else {
+                        Action::Wait(self.delay_ms)
+                    };
+                }
+            }
+        } else if self.launch_id < f {
+            return if self.delay_ms == 0 {
                 Action::Propose
             } else {
-                Action::Wait(steady_delay)
+                Action::Wait(self.delay_ms)
             };
         }
+
         if self.delay_ms == 0 {
             return Action::Propose;
         }
         match self.mode {
-            Mode::A3 => {
-                // A3: f delayed nodes suffer fixed `delay_ms`; remaining nodes suffer 0.
-                if self.delayed {
-                    Action::Wait(self.delay_ms)
-                } else {
-                    Action::Propose
-                }
-            }
+            Mode::A3 => Action::Propose,
             Mode::A5 => {
-                // A5: first f nodes (0..f) suffer fixed `delay_ms`; others suffer uniform 0..=delay_ms.
-                let fixed_f = (self.committee_size.saturating_sub(1) / 3) as u64;
-                if self.launch_id < fixed_f {
-                    return Action::Wait(self.delay_ms);
-                }
+                // Remaining `n - f` nodes in A5 suffer uniform random delay 0..=delay_ms.
                 let mut hasher = Sha512::new();
                 hasher.update(b"local-proposal-delay-v1");
                 hasher.update(self.seed.to_le_bytes());
@@ -125,38 +142,84 @@ mod tests {
     }
 
     #[test]
-    fn steady_leaders_always_wait_double_max_header_delay() {
-        for p in &[
-            profile(Mode::A3, 0, true),
-            profile(Mode::A3, 10, false),
-            profile(Mode::A5, 0, true),
-            profile(Mode::A5, 10, true),
-        ] {
-            for round in (2..=32).step_by(2) {
-                assert_eq!(p.action(round, || true, 5000), Action::Wait(10_000));
+    fn exact_f_budget_every_round_and_steady_leader_waits_max_header_delay() {
+        // For n=20, f=6: every round has strictly 6 fixed-delay nodes (5000ms).
+        for mode in [Mode::A3, Mode::A5] {
+            // Odd round: 0..6 fixed 5000ms.
+            let odd_fixed: Vec<u64> = (0..20)
+                .filter(|&id| {
+                    let p = profile(
+                        if mode == Mode::A3 { Mode::A3 } else { Mode::A5 },
+                        id,
+                        true,
+                    );
+                    p.action(3, None, 5000) == Action::Wait(5000)
+                })
+                .collect();
+            if mode == Mode::A3 {
+                assert_eq!(odd_fixed, vec![0, 1, 2, 3, 4, 5]);
+            } else {
+                for id in 0..6 {
+                    assert!(odd_fixed.contains(&id));
+                }
             }
+
+            // Even round with steady leader inside 0..5 (e.g. leader=2) -> fixed set is 0..6.
+            let even_in_fixed: Vec<u64> = (0..20)
+                .filter(|&id| {
+                    let p = profile(
+                        if mode == Mode::A3 { Mode::A3 } else { Mode::A5 },
+                        id,
+                        true,
+                    );
+                    p.action(2, Some(2), 5000) == Action::Wait(5000)
+                })
+                .collect();
+            if mode == Mode::A3 {
+                assert_eq!(even_in_fixed, vec![0, 1, 2, 3, 4, 5]);
+            } else {
+                for id in 0..6 {
+                    assert!(even_in_fixed.contains(&id));
+                }
+            }
+
+            // Even round with steady leader outside 0..5 (e.g. leader=12) -> fixed set is 0..5 U {12}.
+            let even_out_fixed: Vec<u64> = (0..20)
+                .filter(|&id| {
+                    let p = profile(
+                        if mode == Mode::A3 { Mode::A3 } else { Mode::A5 },
+                        id,
+                        true,
+                    );
+                    p.action(4, Some(12), 5000) == Action::Wait(5000)
+                })
+                .collect();
+            if mode == Mode::A3 {
+                assert_eq!(even_out_fixed, vec![0, 1, 2, 3, 4, 12]);
+            } else {
+                for id in [0, 1, 2, 3, 4, 12] {
+                    assert!(even_out_fixed.contains(&id));
+                }
+            }
+
+            // Steady leader always uses max_header_delay (distinct from delay_ms if different).
+            let p_leader = profile(
+                if mode == Mode::A3 { Mode::A3 } else { Mode::A5 },
+                12,
+                true,
+            );
+            assert_eq!(p_leader.action(4, Some(12), 4321), Action::Wait(4321));
         }
     }
 
     #[test]
-    fn a3_fixed_f_and_a5_fixed_f_plus_uniform_others() {
-        let a3_slow = profile(Mode::A3, 0, true);
-        let a3_fast = profile(Mode::A3, 6, false);
-        for r in 1..=32 {
-            assert_eq!(a3_slow.action(r, || false, 5000), Action::Wait(5000));
-            assert_eq!(a3_fast.action(r, || false, 5000), Action::Propose);
-        }
-
-        // For n=20, f=6 => launch_id 0..6 fixed 5000ms, 6..20 uniform 0..=5000ms.
-        for id in 0..6 {
-            let p = profile(Mode::A5, id, true);
-            for r in 1..=16 {
-                assert_eq!(p.action(r, || false, 5000), Action::Wait(5000));
-            }
-        }
+    fn a5_non_fixed_nodes_are_deterministic_uniform_and_seed_sensitive() {
         let mut p_rand = profile(Mode::A5, 6, true);
-        let schedule =
-            |p: &ProposalProfile| (1..=32).map(|r| p.action(r, || false, 5000)).collect::<Vec<_>>();
+        let schedule = |p: &ProposalProfile| {
+            (1..=32)
+                .map(|r| p.action(r, Some(19), 5000))
+                .collect::<Vec<_>>()
+        };
         let first = schedule(&p_rand);
         assert_eq!(first, schedule(&p_rand));
         assert!(first
@@ -169,6 +232,6 @@ mod tests {
         p_rand.launch_id += 1;
         assert_ne!(first, schedule(&p_rand));
         p_rand.delay_ms = 0;
-        assert_eq!(p_rand.action(1, || false, 5000), Action::Propose);
+        assert_eq!(p_rand.action(1, None, 5000), Action::Propose);
     }
 }

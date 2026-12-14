@@ -325,7 +325,7 @@ impl Proposer {
                     let next = self.round + 1;
                     let is_steady_leader =
                         next % 2 == 0 && self.committee.leader(next as usize) == self.name;
-                    let required_steady_ms = self.max_header_delay.saturating_mul(2);
+                    let required_steady_ms = self.max_header_delay;
                     if is_steady_leader && profile_delay_armed_ms < required_steady_ms {
                         let extra = required_steady_ms - profile_delay_armed_ms;
                         profile_delay_armed_ms = required_steady_ms;
@@ -343,11 +343,16 @@ impl Proposer {
                 }
             } else if let Some(profile) = self.proposal_profile.as_ref().filter(|_| eligible) {
                 let next = self.round + 1;
-                match profile.action(
-                    next,
-                    || self.committee.leader(next as usize) == self.name,
-                    self.max_header_delay,
-                ) {
+                let steady_leader_id = if next % 2 == 0 {
+                    let leader_key = self.committee.leader(next as usize);
+                    self.authorities
+                        .iter()
+                        .position(|k| *k == leader_key)
+                        .map(|i| i as u64)
+                } else {
+                    None
+                };
+                match profile.action(next, steady_leader_id, self.max_header_delay) {
                     Action::Omit => {
                         info!(
                             "BENCH_PROPOSAL_PROFILE mode={:?} launch_id={} round={} action=omit",
