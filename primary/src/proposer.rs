@@ -115,8 +115,14 @@ impl Proposer {
         let genesis = Certificate::genesis(&committee);
         #[cfg(feature = "benchmark")]
         let proposal_profile = ProposalProfile::from_env(committee.size(), adversary_faults);
-        // Only legacy BULLSHARK_FAULTS > 0 forces Fallback; A3 and A5 keep Steady Leader enabled.
-        let forced_fallback = adversary_faults > 0;
+        let pure_fallback = std::env::var("BULLSHARK_PURE_FALLBACK")
+            .ok()
+            .map_or(false, |v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+        // Legacy BULLSHARK_FAULTS > 0 or explicit BULLSHARK_PURE_FALLBACK=1 (DAG-Rider 4-round Coin)
+        // runs in pure asynchronous Fallback mode; ordinary Bullshark keeps Steady Leader enabled.
+        let forced_fallback = adversary_faults > 0 || pure_fallback;
         tokio::spawn(async move {
             Self {
                 name,
@@ -323,8 +329,9 @@ impl Proposer {
             let (eligible, omit) = if waiting_for_profile {
                 if enough_parents && profile_timer.is_elapsed() {
                     let next = self.round + 1;
-                    let is_steady_leader =
-                        next % 2 == 0 && self.committee.leader(next as usize) == self.name;
+                    let is_steady_leader = !self.forced_fallback
+                        && next % 2 == 0
+                        && self.committee.leader(next as usize) == self.name;
                     let required_steady_ms = self.max_header_delay;
                     if is_steady_leader && profile_delay_armed_ms < required_steady_ms {
                         let extra = required_steady_ms - profile_delay_armed_ms;
@@ -343,7 +350,7 @@ impl Proposer {
                 }
             } else if let Some(profile) = self.proposal_profile.as_ref().filter(|_| eligible) {
                 let next = self.round + 1;
-                let steady_leader_id = if next % 2 == 0 {
+                let steady_leader_id = if !self.forced_fallback && next % 2 == 0 {
                     let leader_key = self.committee.leader(next as usize);
                     self.authorities
                         .iter()

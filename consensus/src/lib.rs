@@ -153,6 +153,14 @@ impl Consensus {
     }
 
     fn forced_fallback_enabled() -> bool {
+        let pure_fallback = std::env::var("BULLSHARK_PURE_FALLBACK")
+            .ok()
+            .map_or(false, |v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+        if pure_fallback {
+            return true;
+        }
         let legacy_dynamic = std::env::var("BULLSHARK_FAULTS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())

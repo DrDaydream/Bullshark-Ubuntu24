@@ -72,29 +72,27 @@ impl ProposalProfile {
         // - Even rounds: Steady Leader waits `max_header_delay`, plus `f - 1` fixed nodes `0..(f-1)`
         //   (or `0..f` when the Steady Leader is already in `0..(f-1)`).
         // - Odd rounds: fixed nodes `0..f` wait `delay_ms`.
-        if round % 2 == 0 {
-            if let Some(leader_id) = steady_leader_launch_id {
-                if self.launch_id == leader_id {
-                    return if max_header_delay == 0 {
-                        Action::Propose
-                    } else {
-                        Action::Wait(max_header_delay)
-                    };
-                }
-                let in_fixed_slow = if f == 0 {
-                    false
-                } else if leader_id < f - 1 {
-                    self.launch_id < f
+        if let Some(leader_id) = steady_leader_launch_id.filter(|_| round % 2 == 0) {
+            if self.launch_id == leader_id {
+                return if max_header_delay == 0 {
+                    Action::Propose
                 } else {
-                    self.launch_id < f - 1
+                    Action::Wait(max_header_delay)
                 };
-                if in_fixed_slow {
-                    return if self.delay_ms == 0 {
-                        Action::Propose
-                    } else {
-                        Action::Wait(self.delay_ms)
-                    };
-                }
+            }
+            let in_fixed_slow = if f == 0 {
+                false
+            } else if leader_id < f - 1 {
+                self.launch_id < f
+            } else {
+                self.launch_id < f - 1
+            };
+            if in_fixed_slow {
+                return if self.delay_ms == 0 {
+                    Action::Propose
+                } else {
+                    Action::Wait(self.delay_ms)
+                };
             }
         } else if self.launch_id < f {
             return if self.delay_ms == 0 {
@@ -209,6 +207,25 @@ mod tests {
                 true,
             );
             assert_eq!(p_leader.action(4, Some(12), 4321), Action::Wait(4321));
+
+            // Pure fallback (DAG-Rider, steady_leader_launch_id=None) on EVEN round delays 0..6.
+            let pure_fb_even: Vec<u64> = (0..20)
+                .filter(|&id| {
+                    let p = profile(
+                        if mode == Mode::A3 { Mode::A3 } else { Mode::A5 },
+                        id,
+                        true,
+                    );
+                    p.action(4, None, 5000) == Action::Wait(5000)
+                })
+                .collect();
+            if mode == Mode::A3 {
+                assert_eq!(pure_fb_even, vec![0, 1, 2, 3, 4, 5]);
+            } else {
+                for id in 0..6 {
+                    assert!(pure_fb_even.contains(&id));
+                }
+            }
         }
     }
 

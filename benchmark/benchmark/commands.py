@@ -49,8 +49,10 @@ class CommandMaker:
             cmd = f'BULLSHARK_BENCH_PROPOSAL_PROFILE={encoded} {cmd}'
         else:
             cmd = f'env -u BULLSHARK_BENCH_PROPOSAL_PROFILE {cmd}'
+        pure_fb_raw = environ.get('BULLSHARK_PURE_FALLBACK', '0').strip().lower()
+        pure_fb = '1' if pure_fb_raw in ('1', 'true', 'yes') else '0'
         if adversary_config is not None:
-            return (f'BULLSHARK_FAULTS=0 BULLSHARK_ADVERSARY_SEED=0 '
+            return (f'BULLSHARK_PURE_FALLBACK={pure_fb} BULLSHARK_FAULTS=0 BULLSHARK_ADVERSARY_SEED=0 '
                     f'BULLSHARK_CLIENT_DURING_SILENCE=pause {cmd}')
         adversary_seed = environ.get('BULLSHARK_ADVERSARY_SEED', '0')
         if (not adversary_seed.isascii() or not adversary_seed.isdigit()
@@ -63,7 +65,7 @@ class CommandMaker:
             raise ValueError(
                 'BULLSHARK_CLIENT_DURING_SILENCE must be send or pause'
             )
-        return (f'BULLSHARK_FAULTS={faults} '
+        return (f'BULLSHARK_PURE_FALLBACK={pure_fb} BULLSHARK_FAULTS={faults} '
                 f'BULLSHARK_ADVERSARY_SEED={adversary_seed} '
                 f'BULLSHARK_CLIENT_DURING_SILENCE={client_during_silence} {cmd}')
 
