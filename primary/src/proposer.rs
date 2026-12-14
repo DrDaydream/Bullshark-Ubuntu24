@@ -115,9 +115,7 @@ impl Proposer {
         let genesis = Certificate::genesis(&committee);
         #[cfg(feature = "benchmark")]
         let proposal_profile = ProposalProfile::from_env(committee.size(), adversary_faults);
-        #[cfg(feature = "benchmark")]
-        let forced_fallback = adversary_faults > 0 || proposal_profile.is_some();
-        #[cfg(not(feature = "benchmark"))]
+        // Only legacy BULLSHARK_FAULTS > 0 forces Fallback; A3 and A5 keep Steady Leader enabled.
         let forced_fallback = adversary_faults > 0;
         tokio::spawn(async move {
             Self {
@@ -292,10 +290,14 @@ impl Proposer {
         let mut advance = true;
         #[cfg(feature = "benchmark")]
         let mut waiting_for_profile = false;
+        #[cfg(feature = "benchmark")]
+        let mut profile_delay_armed_ms: u64 = 0;
         self.prepare_round(self.round + 1).await;
 
         let timer = sleep(Duration::from_millis(self.max_header_delay));
         tokio::pin!(timer);
+        let profile_timer = sleep(Duration::from_millis(0));
+        tokio::pin!(profile_timer);
 
         loop {
             // Check if we can propose a new header. We propose a new header when we have a quorum of parents
@@ -319,10 +321,33 @@ impl Proposer {
             let omit = false;
             #[cfg(feature = "benchmark")]
             let (eligible, omit) = if waiting_for_profile {
-                (timer_expired && enough_parents, false)
+                if enough_parents && profile_timer.is_elapsed() {
+                    let next = self.round + 1;
+                    let is_steady_leader =
+                        next % 2 == 0 && self.committee.leader(next as usize) == self.name;
+                    let required_steady_ms = self.max_header_delay.saturating_mul(2);
+                    if is_steady_leader && profile_delay_armed_ms < required_steady_ms {
+                        let extra = required_steady_ms - profile_delay_armed_ms;
+                        profile_delay_armed_ms = required_steady_ms;
+                        profile_timer
+                            .as_mut()
+                            .reset(Instant::now() + Duration::from_millis(extra));
+                        (false, false)
+                    } else {
+                        waiting_for_profile = false;
+                        profile_delay_armed_ms = 0;
+                        (true, false)
+                    }
+                } else {
+                    (false, false)
+                }
             } else if let Some(profile) = self.proposal_profile.as_ref().filter(|_| eligible) {
                 let next = self.round + 1;
-                match profile.action(next, || self.committee.leader(next as usize) == self.name) {
+                match profile.action(
+                    next,
+                    || self.committee.leader(next as usize) == self.name,
+                    self.max_header_delay,
+                ) {
                     Action::Omit => {
                         info!(
                             "BENCH_PROPOSAL_PROFILE mode={:?} launch_id={} round={} action=omit",
@@ -332,11 +357,15 @@ impl Proposer {
                     }
                     Action::Wait(ms) => {
                         // Keep consuming batch digests and newer parents during the local delay.
-                        debug!("BENCH_PROPOSAL_PROFILE mode={:?} launch_id={} round={} action=delay delay_ms={}", profile.mode, profile.launch_id, next, ms);
-                        timer
+                        debug!(
+                            "BENCH_PROPOSAL_PROFILE mode={:?} launch_id={} round={} action=delay delay_ms={}",
+                            profile.mode, profile.launch_id, next, ms
+                        );
+                        profile_timer
                             .as_mut()
                             .reset(Instant::now() + Duration::from_millis(ms));
                         waiting_for_profile = true;
+                        profile_delay_armed_ms = ms;
                         (false, false)
                     }
                     Action::Propose => (true, false),
@@ -349,6 +378,7 @@ impl Proposer {
                 #[cfg(feature = "benchmark")]
                 {
                     waiting_for_profile = false;
+                    profile_delay_armed_ms = 0;
                 }
 
                 // Advance to the next round.
@@ -377,15 +407,10 @@ impl Proposer {
                     match round.cmp(&self.round) {
                         Ordering::Greater => {
                             // We accept round bigger than our current round to jump ahead in case we were
-                            // late (or just joined the network).
+                            // late (or just joined the network). Keep any armed profile delay running so
+                            // slow proposers still emit at their latest round once the delay expires.
                             self.round = round;
                             self.last_parents = parents;
-                            // Newer parents supersede a delayed local proposal. Keep its payload.
-                            #[cfg(feature = "benchmark")]
-                            if waiting_for_profile {
-                                waiting_for_profile = false;
-                                timer.as_mut().reset(Instant::now() + Duration::from_millis(self.max_header_delay));
-                            }
                             self.prepare_round(round).await;
                         },
                         Ordering::Less => {
@@ -414,7 +439,15 @@ impl Proposer {
                     self.payload_size += digest.size();
                     self.digests.push((digest, worker_id));
                 }
-                () = &mut timer => {
+                () = &mut profile_timer, if {
+                    #[cfg(feature = "benchmark")]
+                    { waiting_for_profile }
+                    #[cfg(not(feature = "benchmark"))]
+                    { false }
+                } => {
+                    // Re-evaluated at the top of the loop.
+                }
+                () = &mut timer, if !timer_expired => {
                     // Nothing to do.
                 }
             }

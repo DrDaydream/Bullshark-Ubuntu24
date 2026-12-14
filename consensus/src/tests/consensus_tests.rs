@@ -423,17 +423,14 @@ async fn steady_switches_to_fallback_coin_leader_at_quorum_and_recovers() {
 }
 
 #[test]
-fn forced_fallback_profile_matches_a3_and_a5_only() {
-    assert!(Consensus::forced_fallback_from_profile(
-        r#"{"mode":"A3","launch_id":0,"seed":1,"delay_ms":200,"delayed":true}"#
+fn a3_and_a5_keep_steady_leader_enabled() {
+    assert!(!Consensus::forced_fallback_from_profile(
+        r#"{"mode":"A3","launch_id":0,"seed":1,"delay_ms":5000,"delayed":true}"#
     ));
-    assert!(Consensus::forced_fallback_from_profile(
-        r#"{"mode": "A5", "launch_id": 0, "seed": 1, "delay_ms": 200, "delayed": true}"#
+    assert!(!Consensus::forced_fallback_from_profile(
+        r#"{"mode": "A5", "launch_id": 0, "seed": 1, "delay_ms": 5000, "delayed": true}"#
     ));
     assert!(!Consensus::forced_fallback_from_profile(
         r#"{"mode":"A0","launch_id":0,"seed":1,"delay_ms":0,"delayed":false}"#
-    ));
-    assert!(!Consensus::forced_fallback_from_profile(
-        r#"{"mode":"A4","launch_id":0,"seed":1,"delay_ms":200,"delayed":true}"#
     ));
 }

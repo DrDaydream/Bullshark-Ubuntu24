@@ -146,9 +146,10 @@ pub struct Consensus {
 }
 
 impl Consensus {
-    fn forced_fallback_from_profile(raw: &str) -> bool {
-        let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-        compact.contains("\"mode\":\"A3\"") || compact.contains("\"mode\":\"A5\"")
+    fn forced_fallback_from_profile(_raw: &str) -> bool {
+        // A3 and A5 now keep Steady Leader enabled (automatic Steady <-> Fallback
+        // switching) while delaying every even-round Steady Leader by max_header_delay * 2.
+        false
     }
 
     fn forced_fallback_enabled() -> bool {
@@ -159,7 +160,6 @@ impl Consensus {
         if legacy_dynamic {
             return true;
         }
-        // A3 and A5 default directly to the 4-round Coin Fallback path.
         std::env::var("BULLSHARK_BENCH_PROPOSAL_PROFILE")
             .ok()
             .map_or(false, |raw| Self::forced_fallback_from_profile(&raw))

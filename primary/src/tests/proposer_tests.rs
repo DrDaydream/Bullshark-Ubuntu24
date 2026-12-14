@@ -127,7 +127,7 @@ async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round(
 
 #[cfg(feature = "benchmark")]
 #[tokio::test]
-async fn a3_and_a5_propose_round_four_and_advance_immediately_in_fallback() {
+async fn a3_and_a5_delay_steady_leader_by_double_max_header_delay() {
     for (mode, delayed) in &[("A3", false), ("A5", true)] {
         let committee = committee();
         let name = committee.leader(4);
@@ -154,15 +154,11 @@ async fn a3_and_a5_propose_round_four_and_advance_immediately_in_fallback() {
                 .collect::<Vec<_>>()
         };
         let round_three = parents(3);
-        let round_four = parents(4);
         let expected_parents_4: std::collections::BTreeSet<_> =
             round_three.iter().map(|cert| cert.digest()).collect();
-        let expected_parents_5: std::collections::BTreeSet<_> =
-            round_four.iter().map(|cert| cert.digest()).collect();
         let digest_4 = Digest(name.0);
-        let digest_5 = Digest([9u8; 32]);
-        let (tx_parents, rx_core) = channel(2);
-        let (tx_digests, rx_workers) = channel(2);
+        let (_tx_parents, rx_core) = channel(2);
+        let (_tx_digests, rx_workers) = channel(2);
         let (tx_core, mut rx_headers) = channel(2);
         let mut proposer = Proposer {
             name,
@@ -171,7 +167,7 @@ async fn a3_and_a5_propose_round_four_and_advance_immediately_in_fallback() {
             adversary_faults: 0,
             adversary_seed: 0,
             proposal_profile: Some(profile),
-            forced_fallback: true,
+            forced_fallback: false,
             silence_round: 0,
             silent: false,
             pause_batches_during_silence: false,
@@ -180,7 +176,7 @@ async fn a3_and_a5_propose_round_four_and_advance_immediately_in_fallback() {
             worker_handlers: Vec::new(),
             signature_service: SignatureService::new(secret),
             header_size: digest_4.size(),
-            max_header_delay: 5_000,
+            max_header_delay: 120,
             rx_core,
             rx_workers,
             tx_core,
@@ -191,32 +187,25 @@ async fn a3_and_a5_propose_round_four_and_advance_immediately_in_fallback() {
             payload_size: digest_4.size(),
         };
 
+        let start = tokio::time::Instant::now();
         let run = proposer.run();
         tokio::pin!(run);
-        // Round 4 must NOT be omitted under A3/A5.
+        // Round 4 steady leader is delayed by max_header_delay * 2 = 240 ms (not omitted).
         let h4 = tokio::select! {
             _ = &mut run => panic!("proposer exited"),
             value = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv()) => value,
         }
         .expect("round four timed out")
         .unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "expected steady leader delay >= 200ms in {}, got {:?}",
+            mode,
+            start.elapsed()
+        );
         assert_eq!(h4.round, 4, "{}", mode);
         assert_eq!(h4.payload.get(&digest_4), Some(&0), "{}", mode);
         assert_eq!(h4.parents, expected_parents_4, "{}", mode);
         assert!(h4.verify(&crate::common::committee()).is_ok());
-
-        // Round 5 advances immediately on round-4 parents without waiting 5,000 ms.
-        tx_digests.send((digest_5.clone(), 0)).await.unwrap();
-        tx_parents.send((round_four, 4)).await.unwrap();
-        let h5 = tokio::select! {
-            _ = &mut run => panic!("proposer exited"),
-            value = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv()) => value,
-        }
-        .expect("round five timed out")
-        .unwrap();
-        assert_eq!(h5.round, 5, "{}", mode);
-        assert_eq!(h5.payload.get(&digest_5), Some(&0), "{}", mode);
-        assert_eq!(h5.parents, expected_parents_5, "{}", mode);
-        assert!(h5.verify(&crate::common::committee()).is_ok());
     }
 }
